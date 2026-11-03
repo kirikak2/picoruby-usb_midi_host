@@ -3,28 +3,71 @@
 # Provides low-level USB MIDI communication for PicoRuby.
 # Use picoruby-midi for high-level MIDI operations.
 #
+# Several devices can be plugged in at once (through a hub, up to
+# MAX_DEVICES). Each is on a slot of its own, a transport of its own:
+#
+#   USB_MIDI_HOST.instance              # slot 0: the first device (as before)
+#   USB_MIDI_HOST.find("J-6")           # the one plugged in by product name
+#   USB_MIDI_HOST.find(vendor_id: 0x0582, product_id: 0x02a0)
+#   USB_MIDI_HOST.devices               # every one plugged in now
+#   MIDI::Device.new(USB_MIDI_HOST.find("J-6"))
+#
+# Slots go by the order devices are plugged in (one that comes back gets its
+# slot back while no other took it), so pick a device by name rather than by
+# slot when there are several.
 class USB_MIDI_HOST
-  # Get singleton instance
-  def self.instance
-    $__usb_midi_host_instance__ = new if $__usb_midi_host_instance__.nil?
-    $__usb_midi_host_instance__
+  # The transport of a slot (0: the first device)
+  def self.instance(slot = 0)
+    $__usb_midi_host_instances__ = [] unless $__usb_midi_host_instances__
+    $__usb_midi_host_instances__[slot] = new(slot) unless $__usb_midi_host_instances__[slot]
+    $__usb_midi_host_instances__[slot]
+  end
+
+  # The devices plugged in now, by slot
+  def self.devices
+    list = []
+    i = 0
+    while i < MAX_DEVICES
+      dev = instance(i)
+      list << dev if dev.connected?
+      i += 1
+    end
+    list
+  end
+
+  # The device plugged in whose product name is `product` (and / or with
+  # these IDs), or nil
+  def self.find(product = nil, vendor_id: nil, product_id: nil)
+    devices.each do |dev|
+      info = dev.device_info
+      next unless info
+      next if product && info[:product] != product
+      next if vendor_id && info[:vendor_id] != vendor_id
+      next if product_id && info[:product_id] != product_id
+      return dev
+    end
+    nil
   end
 
   # Initialize USB MIDI subsystem
-  def initialize
-    _init
+  def initialize(slot = 0)
+    @slot = slot
+    _init if slot == 0
   end
 
-  # Identifier consumed by picoruby-midi's transport-mask dispatch.
-  # Matches MIDI_TRANSPORT_USB and MIDI_TRANSPORT_ID_USB.
+  attr_reader :slot
+
+  # Identifier consumed by picoruby-midi's transport-mask dispatch: the
+  # slot's transport bit (0x01 = MIDI_TRANSPORT_USB for slot 0; 0 for a slot
+  # no device has taken yet)
   def transport_id
-    1
+    _bit(@slot)
   end
 
   # Get current connection status
   # Returns: DISCONNECTED, CONNECTED, INITIALIZING, or ERROR
   def status
-    _get_status
+    _get_status(@slot)
   end
 
   # Check if a MIDI device is connected
@@ -39,7 +82,7 @@ class USB_MIDI_HOST
   # Returns nil if not connected
   def device_info
     return nil unless connected?
-    _get_device_info
+    _get_device_info(@slot)
   end
 
   # Open a MIDI device for use with picoruby-midi
@@ -57,18 +100,18 @@ class USB_MIDI_HOST
   # @param midi3 [Integer] Third MIDI byte (data 2)
   # @return [Integer] 0 on success, -1 on error
   def send_packet(cable, cin, midi1, midi2, midi3)
-    _send_packet(cable, cin, midi1, midi2, midi3)
+    _send_packet(cable, cin, midi1, midi2, midi3, @slot)
   end
 
   # Get number of bytes available in receive buffer
   def bytes_available
-    _bytes_available
+    _bytes_available(@slot)
   end
 
   # Read available MIDI packets
   # Returns binary String containing USB-MIDI packets (4 bytes each)
   # Returns nil if no data available
   def read_available
-    _read_available
+    _read_available(@slot)
   end
 end

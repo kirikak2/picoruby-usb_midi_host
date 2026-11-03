@@ -42,8 +42,14 @@ end
 
 ### Methods
 
-- `USB_MIDI_HOST.instance` - Singleton handle. Lazily initializes the
-  USB host stack on first call.
+- `USB_MIDI_HOST.instance(slot = 0)` - The handle of a slot (0: the first
+  device). Lazily initializes the USB host stack on first call.
+- `USB_MIDI_HOST.find(product = nil, vendor_id: nil, product_id: nil)` - The
+  device plugged in by product name and / or IDs, or nil. Slots go by the
+  order devices are plugged in, so pick by name when there are several.
+- `USB_MIDI_HOST.devices` - Every device plugged in now.
+- `#slot`, `#transport_id` (the slot's picoruby-midi transport bit; 0 until a
+  device has taken the slot)
 - `transport_id` - Returns 1 (`MIDI_TRANSPORT_ID_USB`)
 - `connected?` / `status` - `DISCONNECTED`, `INITIALIZING`, `CONNECTED`,
   `ERROR`
@@ -58,8 +64,7 @@ end
 
 - ESP32 only at present. Other ports (RP2040 + TinyUSB Host, etc.) are
   planned.
-- Singleton: only one USB MIDI host instance exists per build. It is the
-  first device (slot 0, transport bit 0x01). Further devices on a hub (up to
+- One instance per slot. Slot 0 is the first device (transport bit 0x01). Further devices on a hub (up to
   `USB_MIDI_HOST_MAX_DEVICES`, 4) get a slot and a picoruby-midi transport
   bit of their own (`USB_MIDI_HOST_dev_*` / `USB_MIDI_HOST_dev_bit()` in C),
   routable with `MIDI.route`; a device that comes back gets its slot back.

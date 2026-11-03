@@ -17,14 +17,30 @@ c_usb_midi_init(mrbc_vm *vm, mrbc_value v[], int argc)
     SET_INT_RETURN(ret);
 }
 
+/* The optional slot argument at `pos` (default 0, the first device) */
+static int
+slot_arg(mrbc_value v[], int argc, int pos)
+{
+    return (argc >= pos && v[pos].tt == MRBC_TT_INTEGER) ? (int)v[pos].i : 0;
+}
+
 /*
- * USB_MIDI_HOST._get_status
+ * USB_MIDI_HOST._get_status(slot = 0)
  */
 static void
 c_usb_midi_get_status(mrbc_vm *vm, mrbc_value v[], int argc)
 {
-    usb_midi_host_status_t status = USB_MIDI_HOST_get_status();
+    usb_midi_host_status_t status = USB_MIDI_HOST_dev_status(slot_arg(v, argc, 1));
     SET_INT_RETURN((int)status);
+}
+
+/*
+ * USB_MIDI_HOST._bit(slot = 0)
+ */
+static void
+c_usb_midi_bit(mrbc_vm *vm, mrbc_value v[], int argc)
+{
+    SET_INT_RETURN((int)USB_MIDI_HOST_dev_bit(slot_arg(v, argc, 1)));
 }
 
 /*
@@ -35,7 +51,7 @@ c_usb_midi_get_device_info(mrbc_vm *vm, mrbc_value v[], int argc)
 {
     usb_midi_host_device_info_t info;
 
-    if (!USB_MIDI_HOST_get_device_info(&info)) {
+    if (!USB_MIDI_HOST_dev_info(slot_arg(v, argc, 1), &info)) {
         SET_NIL_RETURN();
         return;
     }
@@ -70,12 +86,12 @@ c_usb_midi_get_device_info(mrbc_vm *vm, mrbc_value v[], int argc)
 }
 
 /*
- * USB_MIDI_HOST._send_packet(cable, cin, midi1, midi2, midi3)
+ * USB_MIDI_HOST._send_packet(cable, cin, midi1, midi2, midi3, slot = 0)
  */
 static void
 c_usb_midi_send_packet(mrbc_vm *vm, mrbc_value v[], int argc)
 {
-    if (argc != 5) {
+    if (argc != 5 && argc != 6) {
         SET_INT_RETURN(-1);
         return;
     }
@@ -86,7 +102,7 @@ c_usb_midi_send_packet(mrbc_vm *vm, mrbc_value v[], int argc)
     uint8_t midi2 = (uint8_t)GET_INT_ARG(4);
     uint8_t midi3 = (uint8_t)GET_INT_ARG(5);
 
-    int ret = USB_MIDI_HOST_send_packet(cable, cin, midi1, midi2, midi3);
+    int ret = USB_MIDI_HOST_dev_send_packet(slot_arg(v, argc, 6), cable, cin, midi1, midi2, midi3);
     SET_INT_RETURN(ret);
 }
 
@@ -96,7 +112,7 @@ c_usb_midi_send_packet(mrbc_vm *vm, mrbc_value v[], int argc)
 static void
 c_usb_midi_bytes_available(mrbc_vm *vm, mrbc_value v[], int argc)
 {
-    int available = USB_MIDI_HOST_bytes_available();
+    int available = USB_MIDI_HOST_dev_bytes_available(slot_arg(v, argc, 1));
     SET_INT_RETURN(available);
 }
 
@@ -106,7 +122,8 @@ c_usb_midi_bytes_available(mrbc_vm *vm, mrbc_value v[], int argc)
 static void
 c_usb_midi_read_available(mrbc_vm *vm, mrbc_value v[], int argc)
 {
-    int available = USB_MIDI_HOST_bytes_available();
+    int slot = slot_arg(v, argc, 1);
+    int available = USB_MIDI_HOST_dev_bytes_available(slot);
 
     if (available < 4) {
         SET_NIL_RETURN();
@@ -116,7 +133,7 @@ c_usb_midi_read_available(mrbc_vm *vm, mrbc_value v[], int argc)
     uint8_t buffer[64];
     size_t max_read = (available > 64) ? 64 : available;
 
-    int read_len = USB_MIDI_HOST_read_packet(buffer, max_read);
+    int read_len = USB_MIDI_HOST_dev_read_packet(slot, buffer, max_read);
 
     if (read_len <= 0) {
         SET_NIL_RETURN();
@@ -148,6 +165,10 @@ mrbc_usb_midi_host_init(mrbc_vm *vm)
     mrbc_set_class_const(class_USB_MIDI_HOST,
                          mrbc_str_to_symid("ERROR"),
                          &mrbc_integer_value(USB_MIDI_HOST_ERROR));
+
+    mrbc_set_class_const(class_USB_MIDI_HOST,
+                         mrbc_str_to_symid("MAX_DEVICES"),
+                         &mrbc_integer_value(USB_MIDI_HOST_MAX_DEVICES));
 
     /* CIN constants */
     mrbc_set_class_const(class_USB_MIDI_HOST,
@@ -181,6 +202,7 @@ mrbc_usb_midi_host_init(mrbc_vm *vm)
     /* Methods */
     mrbc_define_method(vm, class_USB_MIDI_HOST, "_init", c_usb_midi_init);
     mrbc_define_method(vm, class_USB_MIDI_HOST, "_get_status", c_usb_midi_get_status);
+    mrbc_define_method(vm, class_USB_MIDI_HOST, "_bit", c_usb_midi_bit);
     mrbc_define_method(vm, class_USB_MIDI_HOST, "_get_device_info", c_usb_midi_get_device_info);
     mrbc_define_method(vm, class_USB_MIDI_HOST, "_send_packet", c_usb_midi_send_packet);
     mrbc_define_method(vm, class_USB_MIDI_HOST, "_bytes_available", c_usb_midi_bytes_available);

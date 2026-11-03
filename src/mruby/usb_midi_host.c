@@ -24,19 +24,39 @@ mrb_usb_midi_init(mrb_state *mrb, mrb_value self)
     return mrb_fixnum_value(ret);
 }
 
+/* The optional slot argument of the methods below (default 0, the first
+ * device); see USB_MIDI_HOST_MAX_DEVICES */
+static int
+get_slot(mrb_state *mrb)
+{
+    mrb_int slot = 0;
+    mrb_get_args(mrb, "|i", &slot);
+    return (int)slot;
+}
+
 /*
- * USB_MIDI_HOST._get_status
+ * USB_MIDI_HOST._get_status(slot = 0)
  * Returns status as integer
  */
 static mrb_value
 mrb_usb_midi_get_status(mrb_state *mrb, mrb_value self)
 {
-    usb_midi_host_status_t status = USB_MIDI_HOST_get_status();
+    usb_midi_host_status_t status = USB_MIDI_HOST_dev_status(get_slot(mrb));
     return mrb_fixnum_value((mrb_int)status);
 }
 
 /*
- * USB_MIDI_HOST._get_device_info
+ * USB_MIDI_HOST._bit(slot = 0)
+ * The slot's transport bit (0 until a device has taken the slot)
+ */
+static mrb_value
+mrb_usb_midi_bit(mrb_state *mrb, mrb_value self)
+{
+    return mrb_fixnum_value((mrb_int)USB_MIDI_HOST_dev_bit(get_slot(mrb)));
+}
+
+/*
+ * USB_MIDI_HOST._get_device_info(slot = 0)
  * Returns device info as Hash or nil
  */
 static mrb_value
@@ -44,7 +64,7 @@ mrb_usb_midi_get_device_info(mrb_state *mrb, mrb_value self)
 {
     usb_midi_host_device_info_t info;
 
-    if (!USB_MIDI_HOST_get_device_info(&info)) {
+    if (!USB_MIDI_HOST_dev_info(get_slot(mrb), &info)) {
         return mrb_nil_value();
     }
 
@@ -78,18 +98,18 @@ mrb_usb_midi_get_device_info(mrb_state *mrb, mrb_value self)
 }
 
 /*
- * USB_MIDI_HOST._send_packet(cable, cin, midi1, midi2, midi3)
+ * USB_MIDI_HOST._send_packet(cable, cin, midi1, midi2, midi3, slot = 0)
  * Send a single USB-MIDI packet
  */
 static mrb_value
 mrb_usb_midi_send_packet(mrb_state *mrb, mrb_value self)
 {
-    mrb_int cable, cin, midi1, midi2, midi3;
+    mrb_int cable, cin, midi1, midi2, midi3, slot = 0;
 
-    mrb_get_args(mrb, "iiiii", &cable, &cin, &midi1, &midi2, &midi3);
+    mrb_get_args(mrb, "iiiii|i", &cable, &cin, &midi1, &midi2, &midi3, &slot);
 
-    int ret = USB_MIDI_HOST_send_packet(
-        (uint8_t)cable, (uint8_t)cin,
+    int ret = USB_MIDI_HOST_dev_send_packet(
+        (int)slot, (uint8_t)cable, (uint8_t)cin,
         (uint8_t)midi1, (uint8_t)midi2, (uint8_t)midi3
     );
 
@@ -97,24 +117,25 @@ mrb_usb_midi_send_packet(mrb_state *mrb, mrb_value self)
 }
 
 /*
- * USB_MIDI_HOST._bytes_available
+ * USB_MIDI_HOST._bytes_available(slot = 0)
  * Returns number of bytes available in RX buffer
  */
 static mrb_value
 mrb_usb_midi_bytes_available(mrb_state *mrb, mrb_value self)
 {
-    int available = USB_MIDI_HOST_bytes_available();
+    int available = USB_MIDI_HOST_dev_bytes_available(get_slot(mrb));
     return mrb_fixnum_value(available);
 }
 
 /*
- * USB_MIDI_HOST._read_available
+ * USB_MIDI_HOST._read_available(slot = 0)
  * Read available packets as String (binary)
  */
 static mrb_value
 mrb_usb_midi_read_available(mrb_state *mrb, mrb_value self)
 {
-    int available = USB_MIDI_HOST_bytes_available();
+    int slot = get_slot(mrb);
+    int available = USB_MIDI_HOST_dev_bytes_available(slot);
 
     if (available < 4) {
         return mrb_nil_value();
@@ -124,7 +145,7 @@ mrb_usb_midi_read_available(mrb_state *mrb, mrb_value self)
     uint8_t buffer[64];  /* Max 16 packets */
     size_t max_read = (available > 64) ? 64 : available;
 
-    int read_len = USB_MIDI_HOST_read_packet(buffer, max_read);
+    int read_len = USB_MIDI_HOST_dev_read_packet(slot, buffer, max_read);
 
     if (read_len <= 0) {
         return mrb_nil_value();
@@ -153,6 +174,9 @@ mrb_picoruby_usb_midi_host_gem_init(mrb_state *mrb)
     mrb_define_const_id(mrb, class_USB_MIDI_HOST, MRB_SYM(ERROR),
                         mrb_fixnum_value(USB_MIDI_HOST_ERROR));
 
+    mrb_define_const_id(mrb, class_USB_MIDI_HOST, MRB_SYM(MAX_DEVICES),
+                        mrb_fixnum_value(USB_MIDI_HOST_MAX_DEVICES));
+
     /* CIN constants */
     mrb_define_const_id(mrb, class_USB_MIDI_HOST, MRB_SYM(CIN_NOTE_OFF),
                         mrb_fixnum_value(USB_MIDI_HOST_CIN_NOTE_OFF));
@@ -177,15 +201,17 @@ mrb_picoruby_usb_midi_host_gem_init(mrb_state *mrb)
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_init),
                          mrb_usb_midi_init, MRB_ARGS_NONE());
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_get_status),
-                         mrb_usb_midi_get_status, MRB_ARGS_NONE());
+                         mrb_usb_midi_get_status, MRB_ARGS_OPT(1));
+    mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_bit),
+                         mrb_usb_midi_bit, MRB_ARGS_OPT(1));
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_get_device_info),
-                         mrb_usb_midi_get_device_info, MRB_ARGS_NONE());
+                         mrb_usb_midi_get_device_info, MRB_ARGS_OPT(1));
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_send_packet),
-                         mrb_usb_midi_send_packet, MRB_ARGS_REQ(5));
+                         mrb_usb_midi_send_packet, MRB_ARGS_ARG(5, 1));
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_bytes_available),
-                         mrb_usb_midi_bytes_available, MRB_ARGS_NONE());
+                         mrb_usb_midi_bytes_available, MRB_ARGS_OPT(1));
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_read_available),
-                         mrb_usb_midi_read_available, MRB_ARGS_NONE());
+                         mrb_usb_midi_read_available, MRB_ARGS_OPT(1));
 }
 
 void

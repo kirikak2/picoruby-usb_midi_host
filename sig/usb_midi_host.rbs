@@ -15,9 +15,14 @@ class USB_MIDI_HOST
   CIN_SYSEX_END_2: Integer
   CIN_SYSEX_END_3: Integer
 
-  def self.instance: () -> USB_MIDI_HOST
-  def self.new: () -> instance
+  MAX_DEVICES: Integer
 
+  def self.instance: (?Integer slot) -> USB_MIDI_HOST
+  def self.new: (?Integer slot) -> instance
+  def self.devices: () -> Array[USB_MIDI_HOST]
+  def self.find: (?String? product, ?vendor_id: Integer?, ?product_id: Integer?) -> USB_MIDI_HOST?
+
+  attr_reader slot: Integer
   def transport_id: () -> Integer
   def status: () -> Integer
   def connected?: () -> bool
@@ -29,7 +34,8 @@ class USB_MIDI_HOST
 
   private
   def _init: () -> Integer
-  def _get_status: () -> Integer
-  def _get_device_info: () -> (Hash[Symbol, untyped] | nil)
-  def _send_packet: (Integer, Integer, Integer, Integer, Integer) -> Integer
+  def _get_status: (?Integer slot) -> Integer
+  def _bit: (?Integer slot) -> Integer
+  def _get_device_info: (?Integer slot) -> (Hash[Symbol, untyped] | nil)
+  def _send_packet: (Integer, Integer, Integer, Integer, Integer, ?Integer slot) -> Integer
 end
