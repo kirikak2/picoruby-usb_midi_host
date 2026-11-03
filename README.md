@@ -58,6 +58,10 @@ end
 
 - ESP32 only at present. Other ports (RP2040 + TinyUSB Host, etc.) are
   planned.
-- Singleton: only one USB MIDI host instance exists per build.
+- Singleton: only one USB MIDI host instance exists per build. It is the
+  first device (slot 0, transport bit 0x01). Further devices on a hub (up to
+  `USB_MIDI_HOST_MAX_DEVICES`, 4) get a slot and a picoruby-midi transport
+  bit of their own (`USB_MIDI_HOST_dev_*` / `USB_MIDI_HOST_dev_bit()` in C),
+  routable with `MIDI.route`; a device that comes back gets its slot back.
 - Hot-plug aware — `connected?` flips back to false on disconnect, and
   the next plug re-enumerates automatically.

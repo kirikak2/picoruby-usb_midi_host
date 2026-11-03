@@ -16,6 +16,18 @@ extern "C" {
 #endif
 
 /*
+ * Devices: up to USB_MIDI_HOST_MAX_DEVICES at once (through a hub), each in
+ * a slot of its own with its own buffers and transport bit. Slot 0 is the
+ * historical one: the functions without a slot argument, USB_MIDI.instance
+ * and bit 0x01 (MIDI_TRANSPORT_USB). Slots 1.. register a dynamic transport
+ * bit the first time a device takes them; a device that comes back goes to
+ * the slot it had (same VID / PID), so its bit stays.
+ */
+#ifndef USB_MIDI_HOST_MAX_DEVICES
+#define USB_MIDI_HOST_MAX_DEVICES 4
+#endif
+
+/*
  * Device status enumeration
  */
 typedef enum {
@@ -142,23 +154,54 @@ int USB_MIDI_HOST_bytes_available(void);
 int USB_MIDI_HOST_read_packet(uint8_t *out_buffer, size_t max_len);
 
 /*
+ * Per slot (0..USB_MIDI_HOST_MAX_DEVICES-1). The functions above are these
+ * for slot 0.
+ */
+usb_midi_host_status_t USB_MIDI_HOST_dev_status(int slot);
+bool USB_MIDI_HOST_dev_info(int slot, usb_midi_host_device_info_t *info);
+int  USB_MIDI_HOST_dev_send_packet(int slot, uint8_t cable, uint8_t cin,
+                                   uint8_t midi1, uint8_t midi2, uint8_t midi3);
+int  USB_MIDI_HOST_dev_bytes_available(int slot);
+int  USB_MIDI_HOST_dev_read_packet(int slot, uint8_t *out_buffer, size_t max_len);
+
+/* The slot's transport bit (0x01 for slot 0; 0 for a slot no device has
+ * taken yet) */
+uint16_t USB_MIDI_HOST_dev_bit(int slot);
+
+/* What has come in on a slot since its device connected (for the screen) */
+typedef struct {
+    uint32_t in_done;       /* MIDI IN transfers completed (any status) */
+    uint32_t in_bytes;      /* Bytes they brought */
+    uint32_t read_bytes;    /* Bytes read out of the RX buffer */
+    int last_status;        /* usb_transfer_status_t of the last one, -1: none yet */
+} usb_midi_host_stats_t;
+
+bool USB_MIDI_HOST_dev_stats(int slot, usb_midi_host_stats_t *st);
+
+/*
  * Bridge functions (called from USB Host task)
  */
 
-/* Push received data to RX buffer */
-void USB_MIDI_HOST_push_rx_data(const uint8_t *data, size_t len);
+/* A MIDI IN transfer completed with `status` and `bytes` (for the stats) */
+void USB_MIDI_HOST_note_in(int slot, int status, int bytes);
 
-/* Pop TX packet from queue */
-bool USB_MIDI_HOST_pop_tx_packet(uint8_t *out_packet);
+/* Push received data to the slot's RX buffer */
+void USB_MIDI_HOST_push_rx_data(int slot, const uint8_t *data, size_t len);
 
-/* Get number of packets waiting in TX queue */
+/* Pop a TX packet from the slot's queue */
+bool USB_MIDI_HOST_pop_tx_packet(int slot, uint8_t *out_packet);
+
+/* Get number of packets waiting in slot 0's TX queue */
 int USB_MIDI_HOST_tx_queue_depth(void);
 
-/* Notify device connection */
-void USB_MIDI_HOST_notify_connected(const usb_midi_host_device_info_t *info);
+/* The slot for a device with these IDs: the free one it had before, else a
+ * free one no device had, else any free one (-1 when all are taken). The
+ * driver calls it once it knows the device is MIDI. */
+int USB_MIDI_HOST_pick_slot(uint16_t vendor_id, uint16_t product_id);
 
-/* Notify device disconnection */
-void USB_MIDI_HOST_notify_disconnected(void);
+/* Notify device connection / disconnection on a slot */
+void USB_MIDI_HOST_notify_connected(int slot, const usb_midi_host_device_info_t *info);
+void USB_MIDI_HOST_notify_disconnected(int slot);
 
 /*
  * Reference USB Host driver (ports/esp32)

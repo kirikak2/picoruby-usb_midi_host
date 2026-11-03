@@ -3,6 +3,11 @@
  *
  * Thread-safe communication between USB Host task (Core 0)
  * and PicoRuby task (Core 1)
+ *
+ * One slot per device on the host port (several through a hub). Slot 0 is
+ * transport bit 0x01, which picoruby-midi registers itself and reaches
+ * through the functions without a slot argument; the other slots register
+ * a transport of their own here, the first time a device takes them.
  */
 
 #include <string.h>
@@ -18,34 +23,36 @@ static const char *TAG = "USB_MIDI_HOST";
 
 /* TX Queue for MIDI OUT */
 #define MIDI_TX_QUEUE_SIZE 32
-static QueueHandle_t g_tx_queue = NULL;
-
-/* RX Ring Buffer for MIDI IN */
-static usb_midi_host_rx_buffer_t g_rx_buffer;
-
-/* Device state */
-static volatile usb_midi_host_status_t g_status = USB_MIDI_HOST_DISCONNECTED;
-static usb_midi_host_device_info_t g_device_info;
-static SemaphoreHandle_t g_info_mutex = NULL;
 
 /* Ring buffer mask (size must be power of 2) */
 #define RX_BUFFER_MASK (USB_MIDI_HOST_RX_BUFFER_SIZE - 1)
 
-/*
- * Initialize USB MIDI subsystem
- */
-int USB_MIDI_HOST_init(void)
-{
-    /* Create TX queue */
-    if (g_tx_queue == NULL) {
-        g_tx_queue = xQueueCreate(MIDI_TX_QUEUE_SIZE, sizeof(usb_midi_host_tx_event_t));
-        if (g_tx_queue == NULL) {
-            ESP_LOGE(TAG, "Failed to create TX queue");
-            return -1;
-        }
-    }
+typedef struct {
+    QueueHandle_t tx_queue;
+    usb_midi_host_rx_buffer_t rx;
+    volatile usb_midi_host_status_t status;
+    usb_midi_host_device_info_t info;
+    uint16_t last_vid, last_pid;        /* The device that had the slot last */
+    bool used;                          /* A device has had it since boot */
+    midi_transport_t transport;         /* Slots 1..: registered under `bit` */
+    midi_tmask_t bit;
+    uint32_t send_fail_count;
+    usb_midi_host_stats_t stats;
+} host_dev_t;
 
-    /* Create info mutex */
+/* Heap, not .bss: see CLAUDE.md (inline buffers in .bss disturbed LCD init) */
+static host_dev_t *g_devs = NULL;
+static SemaphoreHandle_t g_info_mutex = NULL;
+
+static host_dev_t *dev_at(int slot)
+{
+    if (g_devs == NULL || slot < 0 || slot >= USB_MIDI_HOST_MAX_DEVICES) return NULL;
+    return &g_devs[slot];
+}
+
+/* The slots and the mutex; the buffers come with the first device on a slot */
+static int alloc_devs(void)
+{
     if (g_info_mutex == NULL) {
         g_info_mutex = xSemaphoreCreateMutex();
         if (g_info_mutex == NULL) {
@@ -53,30 +60,110 @@ int USB_MIDI_HOST_init(void)
             return -1;
         }
     }
+    if (g_devs == NULL) {
+        g_devs = (host_dev_t *)heap_caps_calloc(USB_MIDI_HOST_MAX_DEVICES, sizeof(host_dev_t),
+                                                MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (g_devs == NULL) {
+            ESP_LOGE(TAG, "Failed to allocate device slots");
+            return -1;
+        }
+        g_devs[0].bit = MIDI_TRANSPORT_USB;
+    }
+    return 0;
+}
 
-    /* Lazy-allocate the 1KB ring buffer in internal RAM. Keeping it
-     * inline as a static array enlarged the .bss enough to disturb LCD
-     * init on Tab5 under idf.py monitor; see CLAUDE.md. */
-    if (g_rx_buffer.data == NULL) {
-        g_rx_buffer.data = (volatile uint8_t *)heap_caps_malloc(
+/* The TX queue and the 1KB ring buffer, in internal RAM */
+static int alloc_buffers(host_dev_t *d)
+{
+    if (d->tx_queue == NULL) {
+        d->tx_queue = xQueueCreate(MIDI_TX_QUEUE_SIZE, sizeof(usb_midi_host_tx_event_t));
+        if (d->tx_queue == NULL) {
+            ESP_LOGE(TAG, "Failed to create TX queue");
+            return -1;
+        }
+    }
+    if (d->rx.data == NULL) {
+        d->rx.data = (volatile uint8_t *)heap_caps_malloc(
             USB_MIDI_HOST_RX_BUFFER_SIZE, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        if (g_rx_buffer.data == NULL) {
+        if (d->rx.data == NULL) {
             ESP_LOGE(TAG, "Failed to allocate RX buffer (%d bytes)",
                      USB_MIDI_HOST_RX_BUFFER_SIZE);
             return -1;
         }
+        d->rx.head = 0;
+        d->rx.tail = 0;
     }
+    return 0;
+}
+
+/* --- The transports of slots 1.. (slot 0's is picoruby-midi's) --- */
+
+static int dyn_send_packet(void *ctx, uint8_t cable, uint8_t cin,
+                           uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    return USB_MIDI_HOST_dev_send_packet((int)(intptr_t)ctx, cable, cin, b1, b2, b3);
+}
+
+static int dyn_read_bytes(void *ctx, uint8_t *buf, size_t maxlen)
+{
+    return USB_MIDI_HOST_dev_read_packet((int)(intptr_t)ctx, buf, maxlen);
+}
+
+static int dyn_bytes_available(void *ctx)
+{
+    return USB_MIDI_HOST_dev_bytes_available((int)(intptr_t)ctx);
+}
+
+static bool dyn_is_connected(void *ctx)
+{
+    return USB_MIDI_HOST_dev_status((int)(intptr_t)ctx) == USB_MIDI_HOST_CONNECTED;
+}
+
+static const midi_transport_ops_t g_dyn_ops = {
+    .send_packet     = dyn_send_packet,
+    .read_bytes      = dyn_read_bytes,
+    .bytes_available = dyn_bytes_available,
+    .is_connected    = dyn_is_connected,
+    .transport_id    = MIDI_TRANSPORT_ID_USB,
+};
+
+/* Give slot 1.. a transport bit, once (the registry never frees one) */
+static void register_slot(int slot)
+{
+    host_dev_t *d = &g_devs[slot];
+    if (slot == 0 || d->bit != 0) return;
+    d->transport.ops = &g_dyn_ops;
+    d->transport.ctx = (void *)(intptr_t)slot;
+    d->bit = MIDI_transport_register(&d->transport);
+    if (d->bit == 0) {
+        ESP_LOGW(TAG, "No transport bit left for USB device slot %d", slot);
+        return;
+    }
+    MIDI_Input_add_packet_source(d->bit);
+    ESP_LOGI(TAG, "USB device slot %d is transport 0x%04X", slot, (unsigned)d->bit);
+}
+
+/*
+ * Initialize USB MIDI subsystem
+ */
+int USB_MIDI_HOST_init(void)
+{
+    if (alloc_devs() != 0) return -1;
+    host_dev_t *d = &g_devs[0];
+    if (alloc_buffers(d) != 0) return -1;
 
     /* Initialize RX buffer only if not already connected
      * (preserves data if device connected before Ruby calls init) */
-    if (g_status != USB_MIDI_HOST_CONNECTED) {
-        g_rx_buffer.head = 0;
-        g_rx_buffer.tail = 0;
-        memset((void *)g_rx_buffer.data, 0, USB_MIDI_HOST_RX_BUFFER_SIZE);
+    if (d->status != USB_MIDI_HOST_CONNECTED) {
+        d->rx.head = 0;
+        d->rx.tail = 0;
+        memset((void *)d->rx.data, 0, USB_MIDI_HOST_RX_BUFFER_SIZE);
 
         /* Reset device info and status only if not connected */
-        memset(&g_device_info, 0, sizeof(g_device_info));
-        g_status = USB_MIDI_HOST_DISCONNECTED;
+        if (d->status != USB_MIDI_HOST_INITIALIZING) {
+            memset(&d->info, 0, sizeof(d->info));
+            d->status = USB_MIDI_HOST_DISCONNECTED;
+        }
         ESP_LOGI(TAG, "USB MIDI initialized");
     } else {
         ESP_LOGI(TAG, "USB MIDI already connected, preserving state");
@@ -85,73 +172,100 @@ int USB_MIDI_HOST_init(void)
 }
 
 /*
- * Deinitialize USB MIDI subsystem
+ * Deinitialize USB MIDI subsystem (slot 0)
  */
 void USB_MIDI_HOST_deinit(void)
 {
-    if (g_tx_queue != NULL) {
-        vQueueDelete(g_tx_queue);
-        g_tx_queue = NULL;
+    host_dev_t *d = dev_at(0);
+    if (d == NULL) return;
+    if (d->tx_queue != NULL) {
+        vQueueDelete(d->tx_queue);
+        d->tx_queue = NULL;
     }
-
-    if (g_info_mutex != NULL) {
-        vSemaphoreDelete(g_info_mutex);
-        g_info_mutex = NULL;
-    }
-
-    g_status = USB_MIDI_HOST_DISCONNECTED;
+    d->status = USB_MIDI_HOST_DISCONNECTED;
     ESP_LOGI(TAG, "USB MIDI deinitialized");
 }
 
 /*
- * Get current connection status
+ * Connection status
  */
+usb_midi_host_status_t USB_MIDI_HOST_dev_status(int slot)
+{
+    host_dev_t *d = dev_at(slot);
+    return d ? d->status : USB_MIDI_HOST_DISCONNECTED;
+}
+
 usb_midi_host_status_t USB_MIDI_HOST_get_status(void)
 {
-    return g_status;
+    return USB_MIDI_HOST_dev_status(0);
+}
+
+uint16_t USB_MIDI_HOST_dev_bit(int slot)
+{
+    host_dev_t *d = dev_at(slot);
+    return d ? d->bit : 0;
+}
+
+bool USB_MIDI_HOST_dev_stats(int slot, usb_midi_host_stats_t *st)
+{
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL || st == NULL) return false;
+    *st = d->stats;
+    return true;
+}
+
+void USB_MIDI_HOST_note_in(int slot, int status, int bytes)
+{
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL) return;
+    if (d->stats.in_done == 0) {
+        ESP_LOGI(TAG, "First MIDI IN transfer on slot %d: status %d, %d bytes", slot, status, bytes);
+    }
+    d->stats.in_done++;
+    if (bytes > 0) d->stats.in_bytes += (uint32_t)bytes;
+    d->stats.last_status = status;
 }
 
 /*
- * Get connected device info
+ * Connected device info
  */
-bool USB_MIDI_HOST_get_device_info(usb_midi_host_device_info_t *info)
+bool USB_MIDI_HOST_dev_info(int slot, usb_midi_host_device_info_t *info)
 {
-    if (g_status != USB_MIDI_HOST_CONNECTED || info == NULL) {
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL || d->status != USB_MIDI_HOST_CONNECTED || info == NULL) {
         return false;
     }
-
-    if (g_info_mutex != NULL && xSemaphoreTake(g_info_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        memcpy(info, &g_device_info, sizeof(usb_midi_host_device_info_t));
+    if (xSemaphoreTake(g_info_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        memcpy(info, &d->info, sizeof(usb_midi_host_device_info_t));
         xSemaphoreGive(g_info_mutex);
         return true;
     }
-
-    /* Fallback: copy without mutex protection if mutex doesn't exist */
-    if (g_info_mutex == NULL) {
-        memcpy(info, &g_device_info, sizeof(usb_midi_host_device_info_t));
-        return true;
-    }
-
     return false;
+}
+
+bool USB_MIDI_HOST_get_device_info(usb_midi_host_device_info_t *info)
+{
+    return USB_MIDI_HOST_dev_info(0, info);
 }
 
 /*
  * Send a single USB-MIDI packet
  */
-static uint32_t g_send_fail_count = 0;  // Track consecutive send failures
-
-int USB_MIDI_HOST_send_packet(uint8_t cable, uint8_t cin,
-                         uint8_t midi1, uint8_t midi2, uint8_t midi3)
+int USB_MIDI_HOST_dev_send_packet(int slot, uint8_t cable, uint8_t cin,
+                                  uint8_t midi1, uint8_t midi2, uint8_t midi3)
 {
-    if (g_status != USB_MIDI_HOST_CONNECTED || g_tx_queue == NULL) {
-        g_send_fail_count++;
-        if (g_send_fail_count == 1 || (g_send_fail_count % 100) == 0) {
-            ESP_LOGW(TAG, "send_packet failed: status=%d, queue=%p (fail_count=%lu)",
-                     g_status, g_tx_queue, g_send_fail_count);
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL) return -1;
+    if (d->status != USB_MIDI_HOST_CONNECTED || d->tx_queue == NULL) {
+        /* Track consecutive send failures */
+        d->send_fail_count++;
+        if (d->send_fail_count == 1 || (d->send_fail_count % 100) == 0) {
+            ESP_LOGW(TAG, "send_packet failed: slot=%d, status=%d, queue=%p (fail_count=%lu)",
+                     slot, d->status, d->tx_queue, d->send_fail_count);
         }
         return -1;
     }
-    g_send_fail_count = 0;  // Reset on success
+    d->send_fail_count = 0;  // Reset on success
 
     usb_midi_host_tx_event_t event;
     event.packet[0] = (cable << 4) | (cin & 0x0F);
@@ -159,20 +273,27 @@ int USB_MIDI_HOST_send_packet(uint8_t cable, uint8_t cin,
     event.packet[2] = midi2;
     event.packet[3] = midi3;
 
-    if (xQueueSend(g_tx_queue, &event, pdMS_TO_TICKS(10)) != pdTRUE) {
-        ESP_LOGW(TAG, "TX queue full");
+    if (xQueueSend(d->tx_queue, &event, pdMS_TO_TICKS(10)) != pdTRUE) {
+        ESP_LOGW(TAG, "TX queue full (slot %d)", slot);
         return -1;
     }
 
     return 0;
 }
 
+int USB_MIDI_HOST_send_packet(uint8_t cable, uint8_t cin,
+                              uint8_t midi1, uint8_t midi2, uint8_t midi3)
+{
+    return USB_MIDI_HOST_dev_send_packet(0, cable, cin, midi1, midi2, midi3);
+}
+
 /*
- * Send raw data (multiple 4-byte packets)
+ * Send raw data (multiple 4-byte packets) to slot 0
  */
 int USB_MIDI_HOST_send_raw(const uint8_t *data, size_t len)
 {
-    if (g_status != USB_MIDI_HOST_CONNECTED || g_tx_queue == NULL) {
+    host_dev_t *d = dev_at(0);
+    if (d == NULL || d->status != USB_MIDI_HOST_CONNECTED || d->tx_queue == NULL) {
         return -1;
     }
 
@@ -186,7 +307,7 @@ int USB_MIDI_HOST_send_raw(const uint8_t *data, size_t len)
         usb_midi_host_tx_event_t event;
         memcpy(event.packet, &data[i], 4);
 
-        if (xQueueSend(g_tx_queue, &event, pdMS_TO_TICKS(10)) != pdTRUE) {
+        if (xQueueSend(d->tx_queue, &event, pdMS_TO_TICKS(10)) != pdTRUE) {
             ESP_LOGW(TAG, "TX queue full at packet %d", sent);
             break;
         }
@@ -199,23 +320,31 @@ int USB_MIDI_HOST_send_raw(const uint8_t *data, size_t len)
 /*
  * Get number of bytes available in RX buffer
  */
+int USB_MIDI_HOST_dev_bytes_available(int slot)
+{
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL || d->rx.data == NULL) return 0;
+    uint32_t head = d->rx.head;
+    uint32_t tail = d->rx.tail;
+    return (int)((head - tail) & RX_BUFFER_MASK);
+}
+
 int USB_MIDI_HOST_bytes_available(void)
 {
-    uint32_t head = g_rx_buffer.head;
-    uint32_t tail = g_rx_buffer.tail;
-    return (int)((head - tail) & RX_BUFFER_MASK);
+    return USB_MIDI_HOST_dev_bytes_available(0);
 }
 
 /*
  * Read packets from RX buffer
  */
-int USB_MIDI_HOST_read_packet(uint8_t *out_buffer, size_t max_len)
+int USB_MIDI_HOST_dev_read_packet(int slot, uint8_t *out_buffer, size_t max_len)
 {
-    if (out_buffer == NULL || max_len < 4) {
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL || out_buffer == NULL || max_len < 4) {
         return 0;
     }
 
-    int available = USB_MIDI_HOST_bytes_available();
+    int available = USB_MIDI_HOST_dev_bytes_available(slot);
     if (available < 4) {
         return 0;
     }
@@ -224,16 +353,22 @@ int USB_MIDI_HOST_read_packet(uint8_t *out_buffer, size_t max_len)
     size_t to_read = (available < (int)max_len) ? available : max_len;
     to_read = (to_read / 4) * 4;  /* Align to 4 bytes */
 
-    uint32_t tail = g_rx_buffer.tail;
+    uint32_t tail = d->rx.tail;
     for (size_t i = 0; i < to_read; i++) {
-        out_buffer[i] = g_rx_buffer.data[(tail + i) & RX_BUFFER_MASK];
+        out_buffer[i] = d->rx.data[(tail + i) & RX_BUFFER_MASK];
     }
 
     /* Memory barrier before updating tail */
     __sync_synchronize();
-    g_rx_buffer.tail = (tail + to_read) & RX_BUFFER_MASK;
+    d->rx.tail = (tail + to_read) & RX_BUFFER_MASK;
+    d->stats.read_bytes += (uint32_t)to_read;
 
     return (int)to_read;
+}
+
+int USB_MIDI_HOST_read_packet(uint8_t *out_buffer, size_t max_len)
+{
+    return USB_MIDI_HOST_dev_read_packet(0, out_buffer, max_len);
 }
 
 /*
@@ -245,18 +380,19 @@ int USB_MIDI_HOST_read_packet(uint8_t *out_buffer, size_t max_len)
  * Called from midi_in_transfer_callback
  * Uses overwriting ring buffer - old data is discarded when full
  */
-void USB_MIDI_HOST_push_rx_data(const uint8_t *data, size_t len)
+void USB_MIDI_HOST_push_rx_data(int slot, const uint8_t *data, size_t len)
 {
-    if (data == NULL || len == 0) {
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL || d->rx.data == NULL || data == NULL || len == 0) {
         return;
     }
 
-    uint32_t head = g_rx_buffer.head;
-    uint32_t tail = g_rx_buffer.tail;
+    uint32_t head = d->rx.head;
+    uint32_t tail = d->rx.tail;
 
     /* Write data to buffer */
     for (size_t i = 0; i < len; i++) {
-        g_rx_buffer.data[(head + i) & RX_BUFFER_MASK] = data[i];
+        d->rx.data[(head + i) & RX_BUFFER_MASK] = data[i];
     }
 
     uint32_t new_head = (head + len) & RX_BUFFER_MASK;
@@ -271,26 +407,27 @@ void USB_MIDI_HOST_push_rx_data(const uint8_t *data, size_t len)
         uint32_t new_tail = (new_head + 4) & RX_BUFFER_MASK;  /* Keep 4 bytes margin */
         ESP_LOGD(TAG, "RX buffer overwrite, discarding old data");
         __sync_synchronize();
-        g_rx_buffer.tail = new_tail;
+        d->rx.tail = new_tail;
     }
 
     /* Memory barrier before updating head */
     __sync_synchronize();
-    g_rx_buffer.head = new_head;
+    d->rx.head = new_head;
 }
 
 /*
  * Pop TX packet from queue
  * Called from USB Host task main loop
  */
-bool USB_MIDI_HOST_pop_tx_packet(uint8_t *out_packet)
+bool USB_MIDI_HOST_pop_tx_packet(int slot, uint8_t *out_packet)
 {
-    if (g_tx_queue == NULL || out_packet == NULL) {
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL || d->tx_queue == NULL || out_packet == NULL) {
         return false;
     }
 
     usb_midi_host_tx_event_t event;
-    if (xQueueReceive(g_tx_queue, &event, 0) == pdTRUE) {
+    if (xQueueReceive(d->tx_queue, &event, 0) == pdTRUE) {
         memcpy(out_packet, event.packet, 4);
         return true;
     }
@@ -299,47 +436,70 @@ bool USB_MIDI_HOST_pop_tx_packet(uint8_t *out_packet)
 }
 
 /*
- * Get number of packets waiting in TX queue
+ * Get number of packets waiting in slot 0's TX queue
  */
 int USB_MIDI_HOST_tx_queue_depth(void)
 {
-    if (g_tx_queue == NULL) {
+    host_dev_t *d = dev_at(0);
+    if (d == NULL || d->tx_queue == NULL) {
         return -1;
     }
-    return (int)uxQueueMessagesWaiting(g_tx_queue);
+    return (int)uxQueueMessagesWaiting(d->tx_queue);
+}
+
+/*
+ * Take a slot for a device (see the header)
+ */
+int USB_MIDI_HOST_pick_slot(uint16_t vendor_id, uint16_t product_id)
+{
+    if (alloc_devs() != 0) return -1;
+    int pick = -1;
+    /* The slot it had, then one never used, then any free one */
+    for (int pass = 0; pass < 3 && pick < 0; pass++) {
+        for (int i = 0; i < USB_MIDI_HOST_MAX_DEVICES; i++) {
+            host_dev_t *d = &g_devs[i];
+            if (d->status != USB_MIDI_HOST_DISCONNECTED) continue;
+            if ((pass == 0 && d->used && d->last_vid == vendor_id && d->last_pid == product_id) ||
+                (pass == 1 && !d->used) || pass == 2) {
+                pick = i;
+                break;
+            }
+        }
+    }
+    if (pick < 0) return -1;
+    host_dev_t *d = &g_devs[pick];
+    if (alloc_buffers(d) != 0) return -1;
+    register_slot(pick);
+    memset(&d->stats, 0, sizeof(d->stats));   /* Counted from this device on */
+    d->stats.last_status = -1;
+    d->status = USB_MIDI_HOST_INITIALIZING;   /* Taken until notify_disconnected */
+    d->used = true;
+    d->last_vid = vendor_id;
+    d->last_pid = product_id;
+    return pick;
 }
 
 /*
  * Notify device connection
  */
-void USB_MIDI_HOST_notify_connected(const usb_midi_host_device_info_t *info)
+void USB_MIDI_HOST_notify_connected(int slot, const usb_midi_host_device_info_t *info)
 {
-    if (info == NULL) {
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL || info == NULL) {
         return;
     }
 
-    /* Ensure mutex exists (may be called before USB_MIDI_HOST_init) */
-    if (g_info_mutex == NULL) {
-        g_info_mutex = xSemaphoreCreateMutex();
-        if (g_info_mutex == NULL) {
-            ESP_LOGE(TAG, "Failed to create mutex in notify_connected");
-            /* Still set status even without mutex protection */
-            memcpy(&g_device_info, info, sizeof(usb_midi_host_device_info_t));
-            g_status = USB_MIDI_HOST_CONNECTED;
-            ESP_LOGI(TAG, "MIDI device connected (no mutex): %s", g_device_info.product);
-            return;
-        }
-    }
-
+    d->rx.head = 0;
+    d->rx.tail = 0;
     if (xSemaphoreTake(g_info_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        memcpy(&g_device_info, info, sizeof(usb_midi_host_device_info_t));
-        g_status = USB_MIDI_HOST_CONNECTED;
+        memcpy(&d->info, info, sizeof(usb_midi_host_device_info_t));
+        d->status = USB_MIDI_HOST_CONNECTED;
         xSemaphoreGive(g_info_mutex);
-        ESP_LOGI(TAG, "MIDI device connected: %s", g_device_info.product);
+        ESP_LOGI(TAG, "MIDI device connected on slot %d: %s", slot, d->info.product);
     } else {
         /* Mutex take failed, but still try to set status */
         ESP_LOGW(TAG, "Mutex take failed, setting status without lock");
-        g_status = USB_MIDI_HOST_CONNECTED;
+        d->status = USB_MIDI_HOST_CONNECTED;
     }
 
     /* Auto-restart MIDI input task if it was previously started */
@@ -355,31 +515,36 @@ void USB_MIDI_HOST_notify_connected(const usb_midi_host_device_info_t *info)
 /*
  * Notify device disconnection
  */
-void USB_MIDI_HOST_notify_disconnected(void)
+void USB_MIDI_HOST_notify_disconnected(int slot)
 {
-    /* Set status first to stop new sends */
-    g_status = USB_MIDI_HOST_DISCONNECTED;
+    host_dev_t *d = dev_at(slot);
+    if (d == NULL) return;
 
-    /* Stop MIDI input task if running */
-    if (MIDI_Input_is_running()) {
+    /* Set status first to stop new sends */
+    bool was_connected = d->status == USB_MIDI_HOST_CONNECTED;
+    d->status = USB_MIDI_HOST_DISCONNECTED;
+
+    /* Stop MIDI input task if running: MIDI::Input reads slot 0 only (with
+     * routes left it only drains its queues; see MIDI_Input_stop) */
+    if (slot == 0 && was_connected && MIDI_Input_is_running()) {
         ESP_LOGI(TAG, "Stopping MIDI input task due to disconnect");
         MIDI_Input_stop();
     }
 
     /* Clear RX buffer */
-    g_rx_buffer.head = 0;
-    g_rx_buffer.tail = 0;
+    d->rx.head = 0;
+    d->rx.tail = 0;
 
     /* Clear TX queue */
-    if (g_tx_queue != NULL) {
-        xQueueReset(g_tx_queue);
+    if (d->tx_queue != NULL) {
+        xQueueReset(d->tx_queue);
     }
 
     /* Clear device info */
-    if (g_info_mutex != NULL && xSemaphoreTake(g_info_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-        memset(&g_device_info, 0, sizeof(usb_midi_host_device_info_t));
+    if (xSemaphoreTake(g_info_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        memset(&d->info, 0, sizeof(usb_midi_host_device_info_t));
         xSemaphoreGive(g_info_mutex);
     }
 
-    ESP_LOGI(TAG, "MIDI device disconnected");
+    if (was_connected) ESP_LOGI(TAG, "MIDI device disconnected from slot %d", slot);
 }
