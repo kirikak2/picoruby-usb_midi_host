@@ -19,7 +19,7 @@ extern "C" {
  * Devices: up to USB_MIDI_HOST_MAX_DEVICES at once (through a hub), each in
  * a slot of its own with its own buffers and transport bit. Slot 0 is the
  * historical one: the functions without a slot argument, USB_MIDI.instance
- * and bit 0x01 (MIDI_TRANSPORT_USB). Slots 1.. register a dynamic transport
+ * and bit 0x01 (MIDI_TRANSPORT_BIT_USB_HOST). Slots 1.. register a dynamic transport
  * bit the first time a device takes them; a device that comes back goes to
  * the slot it had (same VID / PID), so its bit stays.
  */

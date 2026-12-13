@@ -4,7 +4,8 @@ USB-MIDI Host transport layer for PicoRuby.
 
 Implements a USB MIDI Host: enumerates attached USB MIDI devices, parses
 their interface descriptors, claims the MIDI Streaming subclass, and
-exposes the bulk IN/OUT endpoints as a `picoruby-midi` Transport. The
+exposes the bulk IN/OUT endpoints as a `picoruby-midi` Transport, or, without
+picoruby-midi, as a [picoruby-midibase](#with-picoruby-midibase) transport. The
 ESP-IDF USB Host driver is bundled inside the gem (see
 `ports/esp32/usb_host_driver.c`) so the gem alone is sufficient — the
 host application only needs to call the public API.
@@ -60,13 +61,47 @@ end
   4-byte packet
 - `open_device` - Returns self once a device is connected, otherwise nil
 
+## With picoruby-midibase
+
+Without picoruby-midi, each device (slot) can be a picoruby-midibase
+transport (mruby only): `getevent` / `putevent` / `handle`, a source and sink
+of `MIDIBASE::Router`, like upstream's `UART::MIDI`. The file is
+`mrblib_midibase/usb_midi_host_midibase.rb`, added by a build that has
+picoruby-midibase:
+
+```ruby
+conf.gem github: 'kirikak2/picoruby-usb_midi_host' do |spec|
+  spec.add_dependency 'picoruby-midibase'
+  spec.rbfiles << "#{spec.dir}/mrblib_midibase/usb_midi_host_midibase.rb"
+end
+```
+
+```ruby
+kb = USB_MIDI_HOST.find("J-6") || USB_MIDI_HOST.instance
+router = MIDIBASE::Router.new
+router.connect(:kb, synth)
+Task.new { loop { router.emit(:kb, kb.getevent) } }
+kb.putevent(:control_change, 0, 74, 64)
+```
+
+`getevent` and `read_available` take from the same buffer: use one or the
+other. `getevent` waits while the slot is empty and goes on with the device
+that comes to it.
+
 ## Notes
 
 - ESP32 only at present. Other ports (RP2040 + TinyUSB Host, etc.) are
   planned.
 - One instance per slot. Slot 0 is the first device (transport bit 0x01). Further devices on a hub (up to
-  `USB_MIDI_HOST_MAX_DEVICES`, 4) get a slot and a picoruby-midi transport
-  bit of their own (`USB_MIDI_HOST_dev_*` / `USB_MIDI_HOST_dev_bit()` in C),
-  routable with `MIDI.route`; a device that comes back gets its slot back.
+  `USB_MIDI_HOST_MAX_DEVICES`, 4) get a slot and a transport bit of their
+  own (`USB_MIDI_HOST_dev_*` / `USB_MIDI_HOST_dev_bit()` in C), routable
+  with `MIDI.route`; a device that comes back gets its slot back.
+- The gem depends on
+  [picoruby-midi_transport](https://github.com/kirikak2/picoruby-midi_transport),
+  not on picoruby-midi: the slots register there (as packet sources) and
+  report connects and disconnects there, and picoruby-midi, when it is in
+  the build, listens. Slot 0's reserved bit is registered by picoruby-midi.
+  An ESP-IDF component compiling `ports/esp32/` adds that gem's `include/`
+  to its include path.
 - Hot-plug aware — `connected?` flips back to false on disconnect, and
   the next plug re-enumerates automatically.

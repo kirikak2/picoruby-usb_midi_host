@@ -12,6 +12,7 @@
 #include <mruby/array.h>
 
 #include "../../include/usb_midi_host.h"
+#include "midi_packet.h"   /* picoruby-midi_transport */
 
 /*
  * USB_MIDI_HOST._init
@@ -155,6 +156,56 @@ mrb_usb_midi_read_available(mrb_state *mrb, mrb_value self)
 }
 
 /*
+ * For the picoruby-midibase transport (mrblib_midibase/, mruby only):
+ * MIDIBASE parses a byte stream and encodes whole messages, USB-MIDI
+ * carries 4-byte packets.
+ */
+
+/* What is left of each slot's packet that _read_byte is handing out */
+static midi_packet_reader_t s_readers[USB_MIDI_HOST_MAX_DEVICES];
+
+static int
+read_packet(void *arg, uint8_t pkt[4])
+{
+    return USB_MIDI_HOST_dev_read_packet((int)(intptr_t)arg, pkt, 4);
+}
+
+/*
+ * USB_MIDI_HOST#_read_byte(slot = 0) -> the next MIDI byte the device sent,
+ * or nil
+ */
+static mrb_value
+mrb_usb_midi_read_byte(mrb_state *mrb, mrb_value self)
+{
+    int slot = get_slot(mrb);
+    if (slot < 0 || slot >= USB_MIDI_HOST_MAX_DEVICES) return mrb_nil_value();
+    int b = midi_packet_reader_next(&s_readers[slot], read_packet, (void *)(intptr_t)slot);
+    return b < 0 ? mrb_nil_value() : mrb_fixnum_value(b);
+}
+
+static int
+write_packet(void *arg, uint8_t cin, uint8_t b1, uint8_t b2, uint8_t b3)
+{
+    return USB_MIDI_HOST_dev_send_packet((int)(intptr_t)arg, 0, cin, b1, b2, b3);
+}
+
+/*
+ * USB_MIDI_HOST#_write_message(bytes, slot = 0) -> bytes sent, or -1
+ * `bytes` is one whole message as MIDIBASE.encode makes it.
+ */
+static mrb_value
+mrb_usb_midi_write_message(mrb_state *mrb, mrb_value self)
+{
+    mrb_value str;
+    mrb_int slot = 0;
+    mrb_get_args(mrb, "S|i", &str, &slot);
+    size_t n = RSTRING_LEN(str);
+    int ret = midi_packet_send_message((const uint8_t *)RSTRING_PTR(str), n,
+                                       write_packet, (void *)(intptr_t)slot);
+    return mrb_fixnum_value(ret == 0 ? (mrb_int)n : -1);
+}
+
+/*
  * Gem initialization
  */
 void
@@ -212,6 +263,10 @@ mrb_picoruby_usb_midi_host_gem_init(mrb_state *mrb)
                          mrb_usb_midi_bytes_available, MRB_ARGS_OPT(1));
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_read_available),
                          mrb_usb_midi_read_available, MRB_ARGS_OPT(1));
+    mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_read_byte),
+                         mrb_usb_midi_read_byte, MRB_ARGS_OPT(1));
+    mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_write_message),
+                         mrb_usb_midi_write_message, MRB_ARGS_ARG(1, 1));
 }
 
 void

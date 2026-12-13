@@ -17,7 +17,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "../../include/usb_midi_host.h"
-#include "../../../picoruby-midi/include/midi.h"
+#include "midi_transport.h"   /* picoruby-midi_transport */
 
 static const char *TAG = "USB_MIDI_HOST";
 
@@ -67,7 +67,7 @@ static int alloc_devs(void)
             ESP_LOGE(TAG, "Failed to allocate device slots");
             return -1;
         }
-        g_devs[0].bit = MIDI_TRANSPORT_USB;
+        g_devs[0].bit = MIDI_TRANSPORT_BIT_USB_HOST;
     }
     return 0;
 }
@@ -127,19 +127,20 @@ static const midi_transport_ops_t g_dyn_ops = {
     .transport_id    = MIDI_TRANSPORT_ID_USB,
 };
 
-/* Give slot 1.. a transport bit, once (the registry never frees one) */
+/* Give slot 1.. a transport bit, once (the registry never frees one). A
+ * packet source: whoever reads the transports (picoruby-midi's input task)
+ * reads it; slot 0 is registered under its reserved bit by picoruby-midi. */
 static void register_slot(int slot)
 {
     host_dev_t *d = &g_devs[slot];
     if (slot == 0 || d->bit != 0) return;
     d->transport.ops = &g_dyn_ops;
     d->transport.ctx = (void *)(intptr_t)slot;
-    d->bit = MIDI_transport_register(&d->transport);
+    d->bit = MIDI_transport_register_with(&d->transport, MIDI_TRANSPORT_F_PACKET_SOURCE);
     if (d->bit == 0) {
         ESP_LOGW(TAG, "No transport bit left for USB device slot %d", slot);
         return;
     }
-    MIDI_Input_add_packet_source(d->bit);
     ESP_LOGI(TAG, "USB device slot %d is transport 0x%04X", slot, (unsigned)d->bit);
 }
 
@@ -502,14 +503,9 @@ void USB_MIDI_HOST_notify_connected(int slot, const usb_midi_host_device_info_t 
         d->status = USB_MIDI_HOST_CONNECTED;
     }
 
-    /* Auto-restart MIDI input task if it was previously started */
-    if (MIDI_Input_was_started() && !MIDI_Input_is_running()) {
-        ESP_LOGI(TAG, "Auto-restarting MIDI input task on reconnect");
-        int ret = MIDI_Input_start();
-        if (ret != 0) {
-            ESP_LOGW(TAG, "Failed to auto-restart MIDI input task");
-        }
-    }
+    /* Whoever reads the transports starts its input again if a disconnect
+     * stopped it (picoruby-midi's input task) */
+    MIDI_transport_notify(d->bit, MIDI_TRANSPORT_EV_CONNECTED);
 }
 
 /*
@@ -524,12 +520,9 @@ void USB_MIDI_HOST_notify_disconnected(int slot)
     bool was_connected = d->status == USB_MIDI_HOST_CONNECTED;
     d->status = USB_MIDI_HOST_DISCONNECTED;
 
-    /* Stop MIDI input task if running: MIDI::Input reads slot 0 only (with
-     * routes left it only drains its queues; see MIDI_Input_stop) */
-    if (slot == 0 && was_connected && MIDI_Input_is_running()) {
-        ESP_LOGI(TAG, "Stopping MIDI input task due to disconnect");
-        MIDI_Input_stop();
-    }
+    /* picoruby-midi stops its input task when slot 0 goes (MIDI::Input reads
+     * slot 0 only) */
+    if (was_connected) MIDI_transport_notify(d->bit, MIDI_TRANSPORT_EV_DISCONNECTED);
 
     /* Clear RX buffer */
     d->rx.head = 0;
