@@ -18,11 +18,12 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_err.h"
 #include "usb/usb_host.h"
 
 #include "../../include/usb_midi_host.h"
-#include "../../../picoruby-midi/include/midi.h"
+#include "midi_transport.h"   /* picoruby-midi_transport */
 
 static const char *TAG = "USB_HOST_DRV";
 
@@ -486,6 +487,14 @@ static void action_setup_midi(class_driver_t *driver_obj)
             if (ret != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to claim MIDI interface %d: %s",
                          intf_desc->bInterfaceNumber, esp_err_to_name(ret));
+                if (ret == ESP_ERR_NO_MEM) {
+                    /* The endpoints' pipes are DMA memory (512-byte aligned
+                     * descriptor lists; internal RAM unless
+                     * CONFIG_USB_HOST_DWC_DMA_CAP_MEMORY_IN_PSRAM) */
+                    ESP_LOGE(TAG, "Internal DMA RAM: %u free, largest block %u",
+                             (unsigned)heap_caps_get_free_size(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL),
+                             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL));
+                }
 
                 if (intf_desc->bAlternateSetting == 0) {
                     ESP_LOGI(TAG, "Trying alternate setting 1 for interface %d",
@@ -852,12 +861,12 @@ static void process_midi_tx_queue(class_driver_t *driver_obj)
             driver_obj->tx_pending_since = 0;
             usb_host_transfer_free(transfer);
             if (ret == ESP_ERR_INVALID_STATE) {
-                /* Disconnect mid-flight - stop MIDI input promptly (MIDI::Input
-                 * reads slot 0 only). (The MIDI clock is not ours: it goes to
-                 * whatever it is routed to.) */
-                if (slot == 0 && MIDI_Input_is_running()) {
-                    MIDI_Input_stop();
-                }
+                /* Disconnect mid-flight - say so now, so that whoever reads
+                 * the slot stops promptly (picoruby-midi stops its input task
+                 * for slot 0, which MIDI::Input reads). The disconnect event
+                 * that follows says it again. (The MIDI clock is not ours: it
+                 * goes to whatever it is routed to.) */
+                MIDI_transport_notify(USB_MIDI_HOST_dev_bit(slot), MIDI_TRANSPORT_EV_DISCONNECTED);
                 int discarded = 1;
                 while (USB_MIDI_HOST_pop_tx_packet(slot, packet)) {
                     discarded++;

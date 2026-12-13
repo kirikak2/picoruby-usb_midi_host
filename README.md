@@ -93,11 +93,15 @@ that comes to it.
 - ESP32 only at present. Other ports (RP2040 + TinyUSB Host, etc.) are
   planned.
 - One instance per slot. Slot 0 is the first device (transport bit 0x01). Further devices on a hub (up to
-  `USB_MIDI_HOST_MAX_DEVICES`, 4) get a slot and a picoruby-midi transport
-  bit of their own (`USB_MIDI_HOST_dev_*` / `USB_MIDI_HOST_dev_bit()` in C),
-  routable with `MIDI.route`; a device that comes back gets its slot back.
-- The MIDIBASE adapter's packet helper comes from
+  `USB_MIDI_HOST_MAX_DEVICES`, 4) get a slot and a transport bit of their
+  own (`USB_MIDI_HOST_dev_*` / `USB_MIDI_HOST_dev_bit()` in C), routable
+  with `MIDI.route`; a device that comes back gets its slot back.
+- The gem depends on
   [picoruby-midi_transport](https://github.com/kirikak2/picoruby-midi_transport),
-  which the gem depends on.
+  not on picoruby-midi: the slots register there (as packet sources) and
+  report connects and disconnects there, and picoruby-midi, when it is in
+  the build, listens. Slot 0's reserved bit is registered by picoruby-midi.
+  An ESP-IDF component compiling `ports/esp32/` adds that gem's `include/`
+  to its include path.
 - Hot-plug aware — `connected?` flips back to false on disconnect, and
   the next plug re-enumerates automatically.
