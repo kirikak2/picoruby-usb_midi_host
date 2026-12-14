@@ -57,9 +57,9 @@ class USB_MIDI_HOST
 
   attr_reader :slot
 
-  # Identifier consumed by picoruby-midi's transport-mask dispatch: the
-  # slot's transport bit (0x01 = MIDI_TRANSPORT_USB for slot 0; 0 for a slot
-  # no device has taken yet)
+  # The slot's transport bit (picoruby-midi_transport's registry, what
+  # picoruby-midi routes by). No bit is reserved: slot 0 has one once the
+  # host started, the others once a device first took them; 0 before
   def transport_id
     _bit(@slot)
   end
