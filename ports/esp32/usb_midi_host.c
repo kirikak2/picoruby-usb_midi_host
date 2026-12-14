@@ -4,10 +4,11 @@
  * Thread-safe communication between USB Host task (Core 0)
  * and PicoRuby task (Core 1)
  *
- * One slot per device on the host port (several through a hub). Slot 0 is
- * transport bit 0x01, which picoruby-midi registers itself and reaches
- * through the functions without a slot argument; the other slots register
- * a transport of their own here, the first time a device takes them.
+ * One slot per device on the host port (several through a hub), each a
+ * transport of its own in picoruby-midi_transport's registry. Slot 0 is
+ * also reached through the functions without a slot argument and registers
+ * when the host starts; the other slots register the first time a device
+ * takes them.
  */
 
 #include <string.h>
@@ -50,7 +51,12 @@ static host_dev_t *dev_at(int slot)
     return &g_devs[slot];
 }
 
-/* The slots and the mutex; the buffers come with the first device on a slot */
+static void register_slot(int slot);
+
+/* The slots and the mutex; the buffers come with the first device on a slot.
+ * Slot 0 takes its transport bit now, so that a script can name the first
+ * device (USB_MIDI_HOST.instance, MIDI.route) before one is plugged in;
+ * further slots take theirs when a device first comes to them. */
 static int alloc_devs(void)
 {
     if (g_info_mutex == NULL) {
@@ -67,7 +73,7 @@ static int alloc_devs(void)
             ESP_LOGE(TAG, "Failed to allocate device slots");
             return -1;
         }
-        g_devs[0].bit = MIDI_TRANSPORT_BIT_USB_HOST;
+        register_slot(0);
     }
     return 0;
 }
@@ -96,7 +102,7 @@ static int alloc_buffers(host_dev_t *d)
     return 0;
 }
 
-/* --- The transports of slots 1.. (slot 0's is picoruby-midi's) --- */
+/* --- The slots' transports --- */
 
 static int dyn_send_packet(void *ctx, uint8_t cable, uint8_t cin,
                            uint8_t b1, uint8_t b2, uint8_t b3)
@@ -127,16 +133,18 @@ static const midi_transport_ops_t g_dyn_ops = {
     .transport_id    = MIDI_TRANSPORT_ID_USB,
 };
 
-/* Give slot 1.. a transport bit, once (the registry never frees one). A
- * packet source: whoever reads the transports (picoruby-midi's input task)
- * reads it; slot 0 is registered under its reserved bit by picoruby-midi. */
+/* Give a slot its transport bit, once (the registry never frees one; no bit
+ * is reserved, so the bit is whichever was free). A packet source whose
+ * clock is measured: whoever reads the transports (picoruby-midi's input
+ * task) reads it and its external BPM. */
 static void register_slot(int slot)
 {
     host_dev_t *d = &g_devs[slot];
-    if (slot == 0 || d->bit != 0) return;
+    if (d->bit != 0) return;
     d->transport.ops = &g_dyn_ops;
     d->transport.ctx = (void *)(intptr_t)slot;
-    d->bit = MIDI_transport_register_with(&d->transport, MIDI_TRANSPORT_F_PACKET_SOURCE);
+    d->bit = MIDI_transport_register_with(&d->transport,
+                                          MIDI_TRANSPORT_F_PACKET_SOURCE | MIDI_TRANSPORT_F_TRACK_CLOCK);
     if (d->bit == 0) {
         ESP_LOGW(TAG, "No transport bit left for USB device slot %d", slot);
         return;

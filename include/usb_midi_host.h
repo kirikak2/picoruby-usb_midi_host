@@ -17,11 +17,12 @@ extern "C" {
 
 /*
  * Devices: up to USB_MIDI_HOST_MAX_DEVICES at once (through a hub), each in
- * a slot of its own with its own buffers and transport bit. Slot 0 is the
- * historical one: the functions without a slot argument, USB_MIDI.instance
- * and bit 0x01 (MIDI_TRANSPORT_BIT_USB_HOST). Slots 1.. register a dynamic transport
- * bit the first time a device takes them; a device that comes back goes to
- * the slot it had (same VID / PID), so its bit stays.
+ * a slot of its own with its own buffers and transport bit
+ * (picoruby-midi_transport; no bit is reserved). Slot 0 is the historical
+ * one: the functions without a slot argument, USB_MIDI.instance; it takes
+ * its bit when the host starts. Slots 1.. take theirs the first time a
+ * device takes them; a device that comes back goes to the slot it had
+ * (same VID / PID), so its bit stays. USB_MIDI_HOST_dev_bit() tells it.
  */
 #ifndef USB_MIDI_HOST_MAX_DEVICES
 #define USB_MIDI_HOST_MAX_DEVICES 4
@@ -164,8 +165,9 @@ int  USB_MIDI_HOST_dev_send_packet(int slot, uint8_t cable, uint8_t cin,
 int  USB_MIDI_HOST_dev_bytes_available(int slot);
 int  USB_MIDI_HOST_dev_read_packet(int slot, uint8_t *out_buffer, size_t max_len);
 
-/* The slot's transport bit (0x01 for slot 0; 0 for a slot no device has
- * taken yet) */
+/* The slot's transport bit (whichever was free when it registered: slot 0
+ * once the host started, the others once a device first took them; 0
+ * before that) */
 uint16_t USB_MIDI_HOST_dev_bit(int slot);
 
 /* What has come in on a slot since its device connected (for the screen) */
