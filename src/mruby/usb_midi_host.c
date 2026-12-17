@@ -57,6 +57,24 @@ mrb_usb_midi_bit(mrb_state *mrb, mrb_value self)
 }
 
 /*
+ * USB_MIDI_HOST._stats(slot = 0)
+ * What has come in on the slot since its device connected:
+ * [in_done, in_bytes, read_bytes, last_status] (usb_midi_host_stats_t)
+ */
+static mrb_value
+mrb_usb_midi_stats(mrb_state *mrb, mrb_value self)
+{
+    usb_midi_host_stats_t st;
+    if (!USB_MIDI_HOST_dev_stats(get_slot(mrb), &st)) return mrb_nil_value();
+    mrb_value ary = mrb_ary_new_capa(mrb, 4);
+    mrb_ary_push(mrb, ary, mrb_fixnum_value((mrb_int)st.in_done));
+    mrb_ary_push(mrb, ary, mrb_fixnum_value((mrb_int)st.in_bytes));
+    mrb_ary_push(mrb, ary, mrb_fixnum_value((mrb_int)st.read_bytes));
+    mrb_ary_push(mrb, ary, mrb_fixnum_value((mrb_int)st.last_status));
+    return ary;
+}
+
+/*
  * USB_MIDI_HOST._get_device_info(slot = 0)
  * Returns device info as Hash or nil
  */
@@ -255,6 +273,8 @@ mrb_picoruby_usb_midi_host_gem_init(mrb_state *mrb)
                          mrb_usb_midi_get_status, MRB_ARGS_OPT(1));
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_bit),
                          mrb_usb_midi_bit, MRB_ARGS_OPT(1));
+    mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_stats),
+                         mrb_usb_midi_stats, MRB_ARGS_OPT(1));
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_get_device_info),
                          mrb_usb_midi_get_device_info, MRB_ARGS_OPT(1));
     mrb_define_method_id(mrb, class_USB_MIDI_HOST, MRB_SYM(_send_packet),
