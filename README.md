@@ -5,10 +5,12 @@ USB-MIDI Host transport layer for PicoRuby.
 Implements a USB MIDI Host: enumerates attached USB MIDI devices, parses
 their interface descriptors, claims the MIDI Streaming subclass, and
 exposes the bulk IN/OUT endpoints as a `picoruby-midi` Transport, or, without
-picoruby-midi, as a [picoruby-midibase](#with-picoruby-midibase) transport. The
-ESP-IDF USB Host driver is bundled inside the gem (see
+picoruby-midi, as a [picoruby-midibase](#with-picoruby-midibase) transport. On
+ESP32 the ESP-IDF USB Host driver is bundled inside the gem (see
 `ports/esp32/usb_host_driver.c`) so the gem alone is sufficient — the
-host application only needs to call the public API.
+host application only needs to call the public API. On RP2040 / RP2350 the
+gem provides a TinyUSB class driver and the application keeps the host
+stack (see [RP2040 / RP2350](#rp2040--rp2350)).
 
 ## Usage
 
@@ -60,6 +62,54 @@ end
 - `send_packet(cable, cin, midi1, midi2, midi3)` - Send one USB-MIDI
   4-byte packet
 - `open_device` - Returns self once a device is connected, otherwise nil
+- `_stats(slot)` - `[in_done, in_bytes, read_bytes, last_status]`: the MIDI
+  IN transfers completed since the device connected, the bytes they brought,
+  the bytes read out, and the last transfer's status (-1: none yet). Tells a
+  device that never delivers MIDI IN from input lost further on. mruby only.
+
+## RP2040 / RP2350
+
+`ports/rp2350/usb_midi_host.c` is a USB-MIDI class driver for TinyUSB
+(pico-sdk 2.x ships TinyUSB 0.18, which has no MIDI host class), handed
+to the host stack through `usbh_app_driver_get_cb()`. The application owns
+the host stack: it configures the controller (PIO-USB, say), calls
+`tusb_init()` and runs `tuh_task()`; other class drivers (a HID keyboard)
+keep working next to it, through a hub. The application must not define
+`usbh_app_driver_get_cb()` itself.
+
+```c
+#include "usb_midi_host.h"
+#include "usb_midi_host_rp2350.h"
+
+/* At boot, before the host stack starts */
+USB_MIDI_HOST_set_allocator(my_realloc, my_free);   /* optional */
+USB_MIDI_HOST_start_driver();   /* every slot: buffers and transport bit */
+tusb_init(...);
+
+/* In task context, as often as the USB stack is served */
+USB_MIDI_HOST_service();        /* report connects / disconnects */
+```
+
+- `tuh_task()` may run in task context or in an interrupt handler. The
+  class driver allocates nothing and does not call into the transport
+  registry: `USB_MIDI_HOST_start_driver()` sets up and registers every slot
+  beforehand, and `USB_MIDI_HOST_service()` reports what the driver marked.
+- The API takes `USB_MIDI_HOST_port_lock()` / `_unlock()` around what the
+  driver also touches (the rings, the endpoints). The gem's definitions are
+  weak and do nothing, which is right when `tuh_task()` runs in task
+  context. An application that runs it in an interrupt handler defines both
+  to mask that handler (doing nothing inside it); they must nest.
+- `USB_MIDI_HOST_set_allocator()` gives the slot table and the rings
+  another heap (PSRAM) when the C library's is small; the transfer buffers
+  stay in static memory for the host controller.
+- The driver reads the LANGID table before the names, so devices without US
+  English still report them. A device whose MIDI IN and OUT sit on two
+  MIDIStreaming interfaces keeps one slot.
+- A device is enumerated only if its configuration descriptor fits
+  `CFG_TUH_ENUMERATION_BUFSIZE`; devices with audio interfaces next to MIDI
+  need more than TinyUSB's default (512 is enough for many).
+- `USB_MIDI_HOST_RP2350_RX_SIZE` (default `USB_MIDI_HOST_RX_BUFFER_SIZE`)
+  sets the receive ring of each slot.
 
 ## With picoruby-midibase
 
@@ -90,8 +140,8 @@ that comes to it.
 
 ## Notes
 
-- ESP32 only at present. Other ports (RP2040 + TinyUSB Host, etc.) are
-  planned.
+- Ports: ESP32 (ESP-IDF USB Host, bundled) and RP2040 / RP2350 (a TinyUSB
+  class driver; the application keeps the host stack).
 - One instance per slot. Slot 0 is the first device. Further devices on a hub (up to
   `USB_MIDI_HOST_MAX_DEVICES`, 4) get a slot and a transport bit of their
   own (`USB_MIDI_HOST_dev_*` / `USB_MIDI_HOST_dev_bit()` in C), routable
