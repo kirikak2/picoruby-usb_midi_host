@@ -66,6 +66,7 @@ typedef struct {
     uint8_t midi_in_ep;
     uint8_t midi_out_ep;
     uint16_t midi_in_mps;
+    uint16_t midi_out_mps;
     bool is_midi_device;
     uint8_t num_interfaces;
     int slot;                         /* Bridge slot, -1 until MIDI is set up */
@@ -85,10 +86,26 @@ typedef struct {
 
 #define TX_PENDING_TIMEOUT_MS 500
 
+/* One OUT transfer carries up to this many bytes of the TX queue (16
+ * USB-MIDI packets: a full-speed bulk packet), so a chord leaves in one go
+ * instead of a packet a frame */
+#define TX_BATCH_BYTES 64
+
+/* The class driver waits for client events (and kicks from senders) at
+ * most this long: what else it does -- the OUT transfer's timeout -- can
+ * wait that long */
+#define CLIENT_WAIT_MS 20
+
+/* Above the UI task (the main task, 1), whose drawing would otherwise hold
+ * the sends up a tick at a time; it blocks between events */
+#define CLASS_TASK_PRIORITY 5
+
 /* Lifecycle */
 static TaskHandle_t      g_class_task = NULL;
 static TaskHandle_t      g_lib_task   = NULL;
 static volatile bool     g_running    = false;
+/* The class driver's client while it is registered: senders unblock it */
+static usb_host_client_handle_t volatile g_client_hdl = NULL;
 
 /* Forward declarations */
 static void midi_in_transfer_callback(usb_transfer_t *transfer);
@@ -539,7 +556,10 @@ static void action_setup_midi(class_driver_t *driver_obj)
                          ep_desc->bmAttributes & 0x03, ep_desc->wMaxPacketSize);
 
                 if ((ep_desc->bEndpointAddress & 0x80) == 0) {
-                    if (driver_obj->midi_out_ep == 0) driver_obj->midi_out_ep = ep_desc->bEndpointAddress;
+                    if (driver_obj->midi_out_ep == 0) {
+                        driver_obj->midi_out_ep = ep_desc->bEndpointAddress;
+                        driver_obj->midi_out_mps = USB_EP_DESC_GET_MPS(ep_desc);
+                    }
                     ESP_LOGI(TAG, "MIDI OUT endpoint: 0x%02x", driver_obj->midi_out_ep);
                 } else if (driver_obj->midi_in_ep == 0) {
                     driver_obj->midi_in_ep = ep_desc->bEndpointAddress;
@@ -836,47 +856,56 @@ static void process_midi_tx_queue(class_driver_t *driver_obj)
         }
     }
 
+    /* As many queued packets as one transfer takes (whole USB-MIDI packets
+     * within the endpoint's max packet size) */
+    size_t cap = TX_BATCH_BYTES;
+    if (driver_obj->midi_out_mps >= 4 && driver_obj->midi_out_mps < cap) {
+        cap = driver_obj->midi_out_mps;
+    }
+    cap &= ~(size_t)3;
     uint8_t packet[4];
-    if (USB_MIDI_HOST_pop_tx_packet(slot, packet)) {
-        usb_transfer_t *transfer;
-        esp_err_t ret = usb_host_transfer_alloc(4, 0, &transfer);
-        if (ret != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to alloc TX transfer");
-            return;
-        }
+    if (!USB_MIDI_HOST_pop_tx_packet(slot, packet)) return;
 
-        memcpy(transfer->data_buffer, packet, 4);
-        transfer->device_handle = driver_obj->dev_hdl;
-        transfer->bEndpointAddress = driver_obj->midi_out_ep;
-        transfer->num_bytes = 4;
-        transfer->timeout_ms = 100;
-        transfer->callback = midi_out_transfer_callback;
-        transfer->context = driver_obj;
+    usb_transfer_t *transfer;
+    esp_err_t ret = usb_host_transfer_alloc(TX_BATCH_BYTES, 0, &transfer);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Failed to alloc TX transfer");
+        return;
+    }
+    memcpy(transfer->data_buffer, packet, 4);
+    size_t len = 4;
+    while (len + 4 <= cap && USB_MIDI_HOST_pop_tx_packet(slot, transfer->data_buffer + len)) {
+        len += 4;
+    }
+    transfer->device_handle = driver_obj->dev_hdl;
+    transfer->bEndpointAddress = driver_obj->midi_out_ep;
+    transfer->num_bytes = (int)len;
+    transfer->timeout_ms = 100;
+    transfer->callback = midi_out_transfer_callback;
+    transfer->context = driver_obj;
 
-        driver_obj->tx_pending = true;
-        driver_obj->tx_pending_since = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-        ret = usb_host_transfer_submit(transfer);
-        if (ret != ESP_OK) {
-            driver_obj->tx_pending = false;
-            driver_obj->tx_pending_since = 0;
-            usb_host_transfer_free(transfer);
-            if (ret == ESP_ERR_INVALID_STATE) {
-                /* Disconnect mid-flight - say so now, so that whoever reads
-                 * the slot stops promptly (picoruby-midi stops its input task
-                 * for slot 0, which MIDI::Input reads). The disconnect event
-                 * that follows says it again. (The MIDI clock is not ours: it
-                 * goes to whatever it is routed to.) */
-                MIDI_transport_notify(USB_MIDI_HOST_dev_bit(slot), MIDI_TRANSPORT_EV_DISCONNECTED);
-                int discarded = 1;
-                while (USB_MIDI_HOST_pop_tx_packet(slot, packet)) {
-                    discarded++;
-                }
-                ESP_LOGI(TAG, "Device disconnected during TX, stopped MIDI, discarded %d packets",
-                         discarded);
-            } else {
-                ESP_LOGW(TAG, "TX submit failed: %s", esp_err_to_name(ret));
+    driver_obj->tx_pending = true;
+    driver_obj->tx_pending_since = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    ret = usb_host_transfer_submit(transfer);
+    if (ret != ESP_OK) {
+        driver_obj->tx_pending = false;
+        driver_obj->tx_pending_since = 0;
+        usb_host_transfer_free(transfer);
+        if (ret == ESP_ERR_INVALID_STATE) {
+            /* Disconnect mid-flight - say so now, so that whoever reads
+             * the slot stops promptly (picoruby-midi stops its input task
+             * for slot 0, which MIDI::Input reads). The disconnect event
+             * that follows says it again. (The MIDI clock is not ours: it
+             * goes to whatever it is routed to.) */
+            MIDI_transport_notify(USB_MIDI_HOST_dev_bit(slot), MIDI_TRANSPORT_EV_DISCONNECTED);
+            int discarded = (int)(len / 4);
+            while (USB_MIDI_HOST_pop_tx_packet(slot, packet)) {
+                discarded++;
             }
-            return;
+            ESP_LOGI(TAG, "Device disconnected during TX, stopped MIDI, discarded %d packets",
+                     discarded);
+        } else {
+            ESP_LOGW(TAG, "TX submit failed: %s", esp_err_to_name(ret));
         }
     }
 }
@@ -927,6 +956,7 @@ static void class_driver_task(void *arg)
         },
     };
     ESP_ERROR_CHECK(usb_host_client_register(&client_config, &drv->client_hdl));
+    g_client_hdl = drv->client_hdl;
 
     if (signaling_sem) xSemaphoreGive(signaling_sem);
     vTaskDelay(10);
@@ -940,7 +970,11 @@ static void class_driver_task(void *arg)
             }
         }
 
-        usb_host_client_handle_events(drv->client_hdl, pdMS_TO_TICKS(5));
+        /* Sleeps until a client event (a transfer done, a device come or
+         * gone) or a sender's kick (USB_MIDI_HOST_kick_tx). (It used to
+         * poll every "5 ms", which at 100 Hz is no wait at all: a busy
+         * loop sharing the core with the UI task at its priority.) */
+        usb_host_client_handle_events(drv->client_hdl, pdMS_TO_TICKS(CLIENT_WAIT_MS));
 
         take_pending(drv);
         for (int i = 0; i < MAX_ENTRIES; i++) {
@@ -948,10 +982,9 @@ static void class_driver_task(void *arg)
         }
         /* Entries a close freed take the devices still waiting */
         take_pending(drv);
-
-        vTaskDelay(pdMS_TO_TICKS(5));
     }
 
+    g_client_hdl = NULL;
     ESP_LOGI(TAG, "Deregistering client");
     ESP_ERROR_CHECK(usb_host_client_deregister(drv->client_hdl));
     g_class_task = NULL;
@@ -1012,7 +1045,7 @@ int USB_MIDI_HOST_start_driver(void)
     BaseType_t ok;
 
     ok = xTaskCreatePinnedToCore(class_driver_task, "usb_midi_drv",
-                                 4096, signaling_sem, 1, &g_class_task, 0);
+                                 4096, signaling_sem, CLASS_TASK_PRIORITY, &g_class_task, 0);
     if (ok != pdTRUE) {
         ESP_LOGE(TAG, "Failed to create class driver task");
         g_running = false;
@@ -1043,6 +1076,12 @@ int USB_MIDI_HOST_start_driver(void)
 
     ESP_LOGI(TAG, "USB host driver started");
     return 0;
+}
+
+void USB_MIDI_HOST_kick_tx(void)
+{
+    usb_host_client_handle_t hdl = g_client_hdl;
+    if (hdl != NULL && g_running) usb_host_client_unblock(hdl);
 }
 
 void USB_MIDI_HOST_stop_driver(void)
