@@ -176,6 +176,7 @@ typedef struct {
     uint32_t in_bytes;      /* Bytes they brought */
     uint32_t read_bytes;    /* Bytes read out of the RX buffer */
     int last_status;        /* usb_transfer_status_t of the last one, -1: none yet */
+    uint32_t tx_dropped;    /* Packets sent while the TX queue was full */
 } usb_midi_host_stats_t;
 
 bool USB_MIDI_HOST_dev_stats(int slot, usb_midi_host_stats_t *st);
@@ -192,6 +193,10 @@ void USB_MIDI_HOST_push_rx_data(int slot, const uint8_t *data, size_t len);
 
 /* Pop a TX packet from the slot's queue */
 bool USB_MIDI_HOST_pop_tx_packet(int slot, uint8_t *out_packet);
+
+/* Packets were queued: wake the driver task to send them (the driver
+ * implements it; safe from any task, not from an ISR) */
+void USB_MIDI_HOST_kick_tx(void);
 
 /* Get number of packets waiting in slot 0's TX queue */
 int USB_MIDI_HOST_tx_queue_depth(void);

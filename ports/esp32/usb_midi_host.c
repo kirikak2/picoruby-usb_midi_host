@@ -22,8 +22,11 @@
 
 static const char *TAG = "USB_MIDI_HOST";
 
-/* TX Queue for MIDI OUT */
-#define MIDI_TX_QUEUE_SIZE 32
+/* TX Queue for MIDI OUT. Deep enough for a beat's notes and their offs
+ * with a clock in between: senders never wait on it (the clock and the
+ * note scheduler send from the esp_timer task, where a wait would hold up
+ * every timer). */
+#define MIDI_TX_QUEUE_SIZE 128
 
 /* Ring buffer mask (size must be power of 2) */
 #define RX_BUFFER_MASK (USB_MIDI_HOST_RX_BUFFER_SIZE - 1)
@@ -282,11 +285,15 @@ int USB_MIDI_HOST_dev_send_packet(int slot, uint8_t cable, uint8_t cin,
     event.packet[2] = midi2;
     event.packet[3] = midi3;
 
-    if (xQueueSend(d->tx_queue, &event, pdMS_TO_TICKS(10)) != pdTRUE) {
-        ESP_LOGW(TAG, "TX queue full (slot %d)", slot);
+    if (xQueueSend(d->tx_queue, &event, 0) != pdTRUE) {
+        d->stats.tx_dropped++;
+        if (d->stats.tx_dropped == 1 || (d->stats.tx_dropped % 100) == 0) {
+            ESP_LOGW(TAG, "TX queue full (slot %d, %lu dropped)", slot,
+                     (unsigned long)d->stats.tx_dropped);
+        }
         return -1;
     }
-
+    USB_MIDI_HOST_kick_tx();
     return 0;
 }
 
@@ -317,11 +324,14 @@ int USB_MIDI_HOST_send_raw(const uint8_t *data, size_t len)
         memcpy(event.packet, &data[i], 4);
 
         if (xQueueSend(d->tx_queue, &event, pdMS_TO_TICKS(10)) != pdTRUE) {
+            /* (A script's bulk send: it may wait, the driver is sending) */
             ESP_LOGW(TAG, "TX queue full at packet %d", sent);
             break;
         }
         sent++;
+        if ((sent & 7) == 0) USB_MIDI_HOST_kick_tx();
     }
+    if (sent > 0) USB_MIDI_HOST_kick_tx();
 
     return sent;
 }
